@@ -1,0 +1,102 @@
+name: Build Revera with Apple artwork
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag or branch to build (empty = the newest release)"
+        required: false
+        default: ""
+  schedule:
+    # Every day: builds only when upstream has a release that has not been built here yet.
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: https://github.com/caruno-git/Revera
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pick the upstream version
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
+        run: |
+          set -e
+          REF="$INPUT_REF"
+          if [ -z "$REF" ]; then
+            REF=$(git ls-remote --tags --refs --sort=-v:refname "$UPSTREAM" 'v*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' | grep -v -- '-' | head -1)
+          fi
+          [ -n "$REF" ] || { echo "No upstream version found"; exit 1; }
+          TAG="$(echo "$REF" | tr '/' '-')-apple"
+          SKIP=false
+          if [ "${{ github.event_name }}" = "schedule" ] && gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            SKIP=true
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Upstream $REF -> release $TAG (skip: $SKIP)"
+
+      - name: Get upstream and apply the Apple artwork patch
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          git clone --depth 1 --branch "${{ steps.pick.outputs.ref }}" "$UPSTREAM" upstream
+          cd upstream
+          if ! git apply --3way --whitespace=nowarn ../apple-artwork.patch; then
+            echo "::error::The patch no longer applies to ${{ steps.pick.outputs.ref }}: upstream changed the same code. The patch has to be updated."
+            exit 1
+          fi
+
+      - name: Signing key
+        if: steps.pick.outputs.skip != 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            mkdir -p upstream/base/keystore
+            echo "$KEYSTORE_BASE64" | base64 -d > upstream/base/keystore/debug.keystore
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret: this build gets a random key and will not install over the previous one."
+          fi
+
+      - uses: actions/setup-java@v6
+        if: steps.pick.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v4
+        if: steps.pick.outputs.skip != 'true'
+        with:
+          packages: "platforms;android-37.0 build-tools;36.0.0"
+
+      - uses: gradle/actions/setup-gradle@v6
+        if: steps.pick.outputs.skip != 'true'
+
+      - name: Build debug APK
+        if: steps.pick.outputs.skip != 'true'
+        working-directory: upstream/base
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Publish the APK as a release
+        if: steps.pick.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.pick.outputs.tag }}"
+          gh release delete "$TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" upstream/base/app/build/outputs/apk/debug/*.apk \
+            -R "${{ github.repository }}" \
+            --title "Revera ${{ steps.pick.outputs.ref }} + Apple artwork" \
+            --notes "Upstream ${{ steps.pick.outputs.ref }} with the Apple Music artwork patch applied."
